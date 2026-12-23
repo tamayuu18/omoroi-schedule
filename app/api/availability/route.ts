@@ -12,18 +12,22 @@ const MAX_RANGE_DAYS = 62
  * GET /api/availability?pageId=...&date=YYYY-MM-DD
  *   → その日の空き枠一覧 { slots: [...] }
  * GET /api/availability?pageId=...&from=YYYY-MM-DD&to=YYYY-MM-DD
- *   → 期間内で空き枠が 1 つ以上ある日付 { dates: ['YYYY-MM-DD', ...] }
+ *   → 期間内で空き枠が 1 つ以上ある日付と、日付ごとの空き枠
+ *     { dates: ['YYYY-MM-DD', ...], slotsByDate: { 'YYYY-MM-DD': [...] } }
  *     （受付曜日外・過去・受付期間外の日は最初から除外される）
+ *
+ * pageId の代わりに slug=... でも指定できる（予約ページの読み込みと並行して叩くため）。
  */
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url)
   const pageId = searchParams.get('pageId')
+  const slug = searchParams.get('slug')
   const dateStr = searchParams.get('date')
   const fromStr = searchParams.get('from')
   const toStr = searchParams.get('to')
 
-  if (!pageId || (!dateStr && !(fromStr && toStr))) {
-    return NextResponse.json({ error: 'pageId and date (or from/to) are required' }, { status: 400 })
+  if ((!pageId && !slug) || (!dateStr && !(fromStr && toStr))) {
+    return NextResponse.json({ error: 'pageId (or slug) and date (or from/to) are required' }, { status: 400 })
   }
   for (const d of [dateStr, fromStr, toStr]) {
     if (d && !isDateStr(d)) {
@@ -38,7 +42,7 @@ export async function GET(req: NextRequest) {
     const { data: page, error: pageError } = await supabase
       .from('booking_pages')
       .select('*, booking_page_staff(staff(*))')
-      .eq('id', pageId)
+      .eq(pageId ? 'id' : 'slug', pageId ?? slug)
       .single()
 
     if (pageError || !page) {
@@ -81,7 +85,12 @@ export async function GET(req: NextRequest) {
 
       const byDate = await getAvailableSlotsForDates(staffList, candidates, options)
       const dates = candidates.filter((d) => (byDate[d]?.length ?? 0) > 0)
-      return NextResponse.json({ dates })
+      // 日付クリック時に再度 Google Calendar を見に行かなくて済むよう、枠もまとめて返す
+      const slotsByDate: Record<string, Array<{ time: string; staffId: string; staffName: string }>> = {}
+      for (const d of dates) {
+        slotsByDate[d] = byDate[d].map((s) => ({ time: s.time.toISOString(), staffId: s.staffId, staffName: s.staffName }))
+      }
+      return NextResponse.json({ dates, slotsByDate })
     }
 
     // --- 単日: 空き枠一覧 ---

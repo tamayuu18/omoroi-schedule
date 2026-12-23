@@ -161,15 +161,18 @@ export async function getStaffBusyIntervals(
   const calendar = google.calendar({ version: 'v3', auth: oauth2Client })
   const calendarIds = await getCalendarIdsToCheck(calendar, calendarId)
 
-  const busy: Array<{ start: Date; end: Date }> = []
-  for (const id of calendarIds) {
-    try {
-      busy.push(...(await getBusyIntervals(calendar, id, timeMin, timeMax)))
-    } catch (e) {
-      console.error(`getStaffBusyIntervals: getBusyIntervals failed for calendar ${id}:`, e)
-    }
-  }
-  return { calendarIds, busy }
+  // カレンダーごとに直列で取得すると件数分だけ待ち時間が積み上がるため、並列で取得する
+  const perCalendar = await Promise.all(
+    calendarIds.map(async (id) => {
+      try {
+        return await getBusyIntervals(calendar, id, timeMin, timeMax)
+      } catch (e) {
+        console.error(`getStaffBusyIntervals: getBusyIntervals failed for calendar ${id}:`, e)
+        return []
+      }
+    })
+  )
+  return { calendarIds, busy: perCalendar.flat() }
 }
 
 export interface AvailabilityOptions {
@@ -216,38 +219,56 @@ export async function getAvailableSlotsForDates(
   const staffBusyMap: Record<string, Array<{ start: Date; end: Date }>> = {}
   for (const staff of staffList) staffBusyMap[staff.id] = []
 
-  await Promise.all(
-    connectedStaff.map(async (staff) => {
-      try {
-        const { busy } = await getStaffBusyIntervals(staff.id, rangeStart, rangeEnd)
-        staffBusyMap[staff.id] = busy
-      } catch (e) {
-        // 取得失敗時に空き扱いするとブロックがすり抜けるため、ログを必ず残す
-        console.error(`getAvailableSlotsForDates: failed to load calendar for staff ${staff.id}:`, e)
-        staffBusyMap[staff.id] = []
-      }
-    })
-  )
+  const startedAt = Date.now()
+  const supabase = createServiceClient()
+
+  // Google Calendar（スタッフ全員 + 管理者）と DB の問い合わせは互いに依存しないので、
+  // すべて同時に投げて最も遅いもの 1 つ分の待ち時間に抑える。
+  const fetchBusy = async (staffId: string, label: string) => {
+    try {
+      const { busy } = await getStaffBusyIntervals(staffId, rangeStart, rangeEnd)
+      return busy
+    } catch (e) {
+      // 取得失敗時に空き扱いするとブロックがすり抜けるため、ログを必ず残す
+      console.error(`getAvailableSlotsForDates: failed to load ${label} calendar ${staffId}:`, e)
+      return [] as Array<{ start: Date; end: Date }>
+    }
+  }
 
   // 予約イベントは ADMIN_STAFF_ID が設定されていると全て管理者カレンダーに作成される。
   // そのため、管理者カレンダーが埋まっている時間はどのスタッフでも予約不可。
   // 管理者カレンダーの busy を全スタッフの busy に合算する。
-  if (adminStaffId) {
-    try {
-      const { busy: adminBusy } = await getStaffBusyIntervals(adminStaffId, rangeStart, rangeEnd)
-      for (const staff of staffList) staffBusyMap[staff.id].push(...adminBusy)
-    } catch (e) {
-      console.error(`getAvailableSlotsForDates: failed to load admin calendar ${adminStaffId}:`, e)
+  // 管理者自身が担当スタッフでもある場合は二重に取得しない。
+  const adminIsStaff = !!adminStaffId && connectedStaff.some((s) => s.id === adminStaffId)
+
+  const [staffBusyList, adminBusy, existingBookingsRes, allBookingsRes] = await Promise.all([
+    Promise.all(connectedStaff.map((staff) => fetchBusy(staff.id, 'staff'))),
+    adminStaffId && !adminIsStaff ? fetchBusy(adminStaffId, 'admin') : Promise.resolve(null),
+    supabase
+      .from('bookings')
+      .select('staff_id, start_time, end_time')
+      .gte('start_time', rangeStart.toISOString())
+      .lt('start_time', rangeEnd.toISOString())
+      .eq('status', 'confirmed'),
+    // Load total confirmed booking counts per staff for even distribution
+    supabase.from('bookings').select('staff_id').eq('status', 'confirmed'),
+  ])
+
+  connectedStaff.forEach((staff, i) => {
+    staffBusyMap[staff.id] = [...staffBusyList[i]]
+  })
+  const sharedBusy = adminIsStaff ? staffBusyMap[adminStaffId!] : adminBusy
+  if (sharedBusy) {
+    for (const staff of staffList) {
+      if (staff.id !== adminStaffId) staffBusyMap[staff.id].push(...sharedBusy)
     }
   }
 
-  const supabase = createServiceClient()
-  const { data: existingBookings } = await supabase
-    .from('bookings')
-    .select('staff_id, start_time, end_time')
-    .gte('start_time', rangeStart.toISOString())
-    .lt('start_time', rangeEnd.toISOString())
-    .eq('status', 'confirmed')
+  const existingBookings = existingBookingsRes.data
+  const allBookings = allBookingsRes.data
+  console.log(
+    `getAvailableSlotsForDates: loaded ${connectedStaff.length} staff calendars for ${dateStrs.length} days in ${Date.now() - startedAt}ms`
+  )
 
   for (const booking of existingBookings ?? []) {
     const staffId = booking.staff_id
@@ -257,12 +278,6 @@ export async function getAvailableSlotsForDates(
       end: new Date(booking.end_time),
     })
   }
-
-  // Load total confirmed booking counts per staff for even distribution
-  const { data: allBookings } = await supabase
-    .from('bookings')
-    .select('staff_id')
-    .eq('status', 'confirmed')
 
   const bookingCounts: Record<string, number> = {}
   for (const staff of staffList) bookingCounts[staff.id] = 0

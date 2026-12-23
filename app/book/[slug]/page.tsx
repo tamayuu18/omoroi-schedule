@@ -7,6 +7,8 @@ import { ja } from 'date-fns/locale'
 
 // 表示はすべて日本時間に固定する（閲覧者の端末タイムゾーンに左右されない）
 const JST = 'Asia/Tokyo'
+// 月ごとの空き状況をクライアント側で保持する時間。この間は月の行き来や日付クリックで再取得しない
+const MONTH_CACHE_MS = 2 * 60 * 1000
 const fmtJst = (iso: string, pattern: string) => formatInTimeZone(new Date(iso), JST, pattern, { locale: ja })
 import { useRouter } from 'next/navigation'
 
@@ -41,12 +43,30 @@ export default function BookPage({ params }: { params: { slug: string } }) {
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
   const [step, setStep] = useState<'calendar' | 'slots' | 'form'>('calendar')
-  // 月ごとの「空き枠がある日付」一覧（キー: 'yyyy-MM'）。取得済みの月はキャッシュする
-  const [monthAvail, setMonthAvail] = useState<Record<string, string[]>>({})
+  // 月ごとの空き状況（キー: 'yyyy-MM'）。空き枠のある日付と日付ごとの枠を保持し、
+  // 一定時間はキャッシュして月の行き来や日付クリックで再取得しないようにする
+  type MonthAvailability = { dates: string[]; slotsByDate: Record<string, TimeSlot[]>; fetchedAt: number }
+  const [monthAvail, setMonthAvail] = useState<Record<string, MonthAvailability>>({})
   const [monthLoading, setMonthLoading] = useState(false)
   const [monthError, setMonthError] = useState(false)
 
   useEffect(() => {
+    // 予約ページ情報と今月の空き状況は互いに依存しないので同時に取得する
+    // （空き状況は Google Calendar 参照を伴い時間がかかるため、先に投げておく）
+    const month = new Date()
+    const from = format(startOfMonth(month), 'yyyy-MM-dd')
+    const to = format(endOfMonth(month), 'yyyy-MM-dd')
+    const key = format(month, 'yyyy-MM')
+    setMonthLoading(true)
+    fetch(`/api/availability?slug=${params.slug}&from=${from}&to=${to}`)
+      .then(async (r) => {
+        const d = await r.json()
+        if (!r.ok) throw new Error(d.error ?? 'failed')
+        setMonthAvail((prev) => ({ ...prev, [key]: { dates: d.dates ?? [], slotsByDate: d.slotsByDate ?? {}, fetchedAt: Date.now() } }))
+      })
+      .catch(() => setMonthError(true))
+      .finally(() => setMonthLoading(false))
+
     fetch(`/api/booking-pages?slug=${params.slug}`)
       .then((r) => r.json())
       .then((d) => {
@@ -61,7 +81,8 @@ export default function BookPage({ params }: { params: { slug: string } }) {
   const loadMonth = useCallback(
     async (pageId: string, month: Date, force = false) => {
       const key = format(month, 'yyyy-MM')
-      if (!force && monthAvail[key]) return
+      const cached = monthAvail[key]
+      if (!force && cached && Date.now() - cached.fetchedAt < MONTH_CACHE_MS) return
       setMonthLoading(true)
       setMonthError(false)
       try {
@@ -70,7 +91,10 @@ export default function BookPage({ params }: { params: { slug: string } }) {
         const res = await fetch(`/api/availability?pageId=${pageId}&from=${from}&to=${to}`)
         const data = await res.json()
         if (!res.ok) throw new Error(data.error ?? 'failed')
-        setMonthAvail((prev) => ({ ...prev, [key]: data.dates ?? [] }))
+        setMonthAvail((prev) => ({
+          ...prev,
+          [key]: { dates: data.dates ?? [], slotsByDate: data.slotsByDate ?? {}, fetchedAt: Date.now() },
+        }))
       } catch {
         setMonthError(true)
       } finally {
@@ -81,21 +105,28 @@ export default function BookPage({ params }: { params: { slug: string } }) {
   )
 
   useEffect(() => {
-    if (page) loadMonth(page.id, currentMonth)
+    // 初回表示の今月分はマウント時に取得済み。月を移動したときだけここで取得する
+    if (page && !monthLoading) loadMonth(page.id, currentMonth)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page, currentMonth])
 
-  // ある日の枠が 0 件と判明したら、カレンダー上でもその日を選択不可にする
-  function markDateUnavailable(dateStr: string) {
+  // ある日の枠一覧が確定したら、月キャッシュにも反映する（0 件ならその日を選択不可に）
+  function updateDaySlots(dateStr: string, daySlots: TimeSlot[]) {
     const key = dateStr.slice(0, 7)
-    setMonthAvail((prev) => (prev[key] ? { ...prev, [key]: prev[key].filter((d) => d !== dateStr) } : prev))
+    setMonthAvail((prev) => {
+      const m = prev[key]
+      if (!m) return prev
+      const dates = daySlots.length > 0 ? (m.dates.includes(dateStr) ? m.dates : [...m.dates, dateStr].sort()) : m.dates.filter((d) => d !== dateStr)
+      return { ...prev, [key]: { ...m, dates, slotsByDate: { ...m.slotsByDate, [dateStr]: daySlots } } }
+    })
   }
 
+  // サーバーから最新の枠を取り直す（予約失敗時など、空き状況が変わった可能性があるとき用）
   async function fetchDaySlots(dateStr: string): Promise<TimeSlot[]> {
     const res = await fetch(`/api/availability?pageId=${page!.id}&date=${dateStr}`)
     const data = await res.json()
     const daySlots: TimeSlot[] = res.ok ? data.slots ?? [] : []
-    if (daySlots.length === 0) markDateUnavailable(dateStr)
+    updateDaySlots(dateStr, daySlots)
     return daySlots
   }
 
@@ -103,9 +134,15 @@ export default function BookPage({ params }: { params: { slug: string } }) {
     setSelectedDate(day)
     setSelectedSlot(null)
     setSubmitError(null)
-    setSlotsLoading(true)
     setStep('slots')
     const dateStr = format(day, 'yyyy-MM-dd')
+    // 月の空き状況を取得した時点の枠を持っているので、通常はサーバーに問い合わせずに即表示する
+    const cached = monthAvail[dateStr.slice(0, 7)]?.slotsByDate[dateStr]
+    if (cached) {
+      setSlots(cached)
+      return
+    }
+    setSlotsLoading(true)
     setSlots(await fetchDaySlots(dateStr))
     setSlotsLoading(false)
   }
@@ -181,7 +218,7 @@ export default function BookPage({ params }: { params: { slug: string } }) {
 
   const amSlots = slots.filter((s) => Number(fmtJst(s.time, 'H')) < 12)
   const pmSlots = slots.filter((s) => Number(fmtJst(s.time, 'H')) >= 12)
-  const availableDates = monthAvail[monthKey]
+  const availableDates = monthAvail[monthKey]?.dates
 
   return (
     <div className="min-h-screen bg-gray-50 py-8 px-4">
