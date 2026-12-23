@@ -23,6 +23,13 @@ interface BookingPage {
 }
 
 const WEEKDAY_LABELS = ['日', '月', '火', '水', '木', '金', '土']
+// 受付時間の選択肢（0:00〜24:00、1 時間刻み）
+const HOUR_OPTIONS = Array.from({ length: 25 }, (_, h) => h)
+
+function formatDays(days: number[] | null | undefined): string {
+  if (!days || days.length === 0) return '受付曜日なし'
+  return days.map((d) => WEEKDAY_LABELS[d]).join('・')
+}
 
 const EMPTY_FORM = {
   title: '',
@@ -199,27 +206,36 @@ export default function PagesPage() {
             <div className="grid grid-cols-2 gap-4">
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1">受付開始時間</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={23}
+                <select
                   value={form.available_start_hour}
                   onChange={(e) => setForm({ ...form, available_start_hour: Number(e.target.value) })}
                   className="w-full border rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                />
+                >
+                  {HOUR_OPTIONS.filter((h) => h < 24).map((h) => (
+                    <option key={h} value={h}>{h}:00</option>
+                  ))}
+                </select>
               </div>
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1">受付終了時間</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={23}
+                <select
                   value={form.available_end_hour}
                   onChange={(e) => setForm({ ...form, available_end_hour: Number(e.target.value) })}
                   className="w-full border rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                />
+                >
+                  {HOUR_OPTIONS.filter((h) => h > 0).map((h) => (
+                    <option key={h} value={h}>{h}:00</option>
+                  ))}
+                </select>
               </div>
             </div>
+            {form.available_end_hour <= form.available_start_hour ? (
+              <p className="text-xs text-red-600 -mt-2">受付終了時間は受付開始時間より後にしてください（このままでは空き枠が 1 つも表示されません）。</p>
+            ) : (
+              <p className="text-xs text-gray-400 -mt-2">
+                日本時間 {form.available_start_hour}:00〜{form.available_end_hour}:00 の間で、{form.available_end_hour}:00 までに終わる枠のみ表示されます。
+              </p>
+            )}
             <div>
               <label className="block text-sm font-medium text-gray-700 mb-1">予約受付の最小リードタイム（時間）</label>
               <input
@@ -285,7 +301,11 @@ export default function PagesPage() {
               </div>
             </div>
             <div className="flex gap-3">
-              <button type="submit" className="bg-indigo-600 text-white px-6 py-2 rounded-lg text-sm hover:bg-indigo-700">
+              <button
+                type="submit"
+                disabled={form.available_end_hour <= form.available_start_hour}
+                className="bg-indigo-600 text-white px-6 py-2 rounded-lg text-sm hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
                 {editingId ? '保存する' : '作成する'}
               </button>
               <button type="button" onClick={cancelForm} className="border px-6 py-2 rounded-lg text-sm hover:bg-gray-50">
@@ -308,6 +328,9 @@ export default function PagesPage() {
                 <div>
                   <p className="font-medium text-gray-900">{page.title}</p>
                   <p className="text-sm text-gray-500">/book/{page.slug} · {page.duration_minutes}分</p>
+                  <p className="text-xs text-gray-500 mt-1">
+                    受付: {formatDays(page.available_days)} {page.available_start_hour ?? 9}:00〜{page.available_end_hour ?? 18}:00（日本時間）
+                  </p>
                   {page.staff && page.staff.length > 0 && (
                     <p className="text-xs text-gray-400 mt-1">
                       担当: {page.staff.map((s) => s.name).join(', ')}
