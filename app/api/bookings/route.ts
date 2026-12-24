@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabase/server'
-import { createCalendarEvent, isStaffSlotFree } from '@/lib/google-calendar'
+import { createCalendarEvent, isStaffSlotFree, isWithinBusinessHours } from '@/lib/google-calendar'
 import { notifySlackNewBooking } from '@/lib/slack'
 import { format } from 'date-fns'
 import { toZonedTime } from 'date-fns-tz'
@@ -70,6 +70,22 @@ export async function POST(req: NextRequest) {
     if (startTime < earliestBookable) {
       return NextResponse.json(
         { error: `予約はあと${minNoticeHours}時間以降の枠のみ可能です。` },
+        { status: 409 }
+      )
+    }
+
+    // 1.5) 受付時間・受付曜日の範囲内か（画面表示後に設定が変わった場合や不正な送信を弾く）
+    if (
+      !isWithinBusinessHours(
+        startTime,
+        endTime,
+        page.available_start_hour ?? 9,
+        page.available_end_hour ?? 18,
+        page.available_days
+      )
+    ) {
+      return NextResponse.json(
+        { error: 'この時間帯は受付時間外です。別の時間をお選びください。' },
         { status: 409 }
       )
     }

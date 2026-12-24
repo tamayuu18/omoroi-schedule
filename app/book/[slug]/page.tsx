@@ -1,8 +1,15 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { format, startOfMonth, endOfMonth, eachDayOfInterval, isSameDay, isBefore, startOfDay, addDays } from 'date-fns'
+import { formatInTimeZone } from 'date-fns-tz'
 import { ja } from 'date-fns/locale'
+
+// 表示はすべて日本時間に固定する（閲覧者の端末タイムゾーンに左右されない）
+const JST = 'Asia/Tokyo'
+// 月ごとの空き状況をクライアント側で保持する時間。この間は月の行き来や日付クリックで再取得しない
+const MONTH_CACHE_MS = 2 * 60 * 1000
+const fmtJst = (iso: string, pattern: string) => formatInTimeZone(new Date(iso), JST, pattern, { locale: ja })
 import { useRouter } from 'next/navigation'
 
 interface BookingPage {
@@ -12,6 +19,8 @@ interface BookingPage {
   duration_minutes: number
   max_days_ahead: number
   available_days: number[]
+  available_start_hour: number
+  available_end_hour: number
   min_notice_hours: number
 }
 
@@ -34,8 +43,30 @@ export default function BookPage({ params }: { params: { slug: string } }) {
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
   const [step, setStep] = useState<'calendar' | 'slots' | 'form'>('calendar')
+  // 月ごとの空き状況（キー: 'yyyy-MM'）。空き枠のある日付と日付ごとの枠を保持し、
+  // 一定時間はキャッシュして月の行き来や日付クリックで再取得しないようにする
+  type MonthAvailability = { dates: string[]; slotsByDate: Record<string, TimeSlot[]>; fetchedAt: number }
+  const [monthAvail, setMonthAvail] = useState<Record<string, MonthAvailability>>({})
+  const [monthLoading, setMonthLoading] = useState(false)
+  const [monthError, setMonthError] = useState(false)
 
   useEffect(() => {
+    // 予約ページ情報と今月の空き状況は互いに依存しないので同時に取得する
+    // （空き状況は Google Calendar 参照を伴い時間がかかるため、先に投げておく）
+    const month = new Date()
+    const from = format(startOfMonth(month), 'yyyy-MM-dd')
+    const to = format(endOfMonth(month), 'yyyy-MM-dd')
+    const key = format(month, 'yyyy-MM')
+    setMonthLoading(true)
+    fetch(`/api/availability?slug=${params.slug}&from=${from}&to=${to}`)
+      .then(async (r) => {
+        const d = await r.json()
+        if (!r.ok) throw new Error(d.error ?? 'failed')
+        setMonthAvail((prev) => ({ ...prev, [key]: { dates: d.dates ?? [], slotsByDate: d.slotsByDate ?? {}, fetchedAt: Date.now() } }))
+      })
+      .catch(() => setMonthError(true))
+      .finally(() => setMonthLoading(false))
+
     fetch(`/api/booking-pages?slug=${params.slug}`)
       .then((r) => r.json())
       .then((d) => {
@@ -44,16 +75,75 @@ export default function BookPage({ params }: { params: { slug: string } }) {
       })
   }, [params.slug])
 
+  const monthKey = format(currentMonth, 'yyyy-MM')
+
+  // 表示中の月の空き状況（空き枠が 1 つ以上ある日付）を取得する
+  const loadMonth = useCallback(
+    async (pageId: string, month: Date, force = false) => {
+      const key = format(month, 'yyyy-MM')
+      const cached = monthAvail[key]
+      if (!force && cached && Date.now() - cached.fetchedAt < MONTH_CACHE_MS) return
+      setMonthLoading(true)
+      setMonthError(false)
+      try {
+        const from = format(startOfMonth(month), 'yyyy-MM-dd')
+        const to = format(endOfMonth(month), 'yyyy-MM-dd')
+        const res = await fetch(`/api/availability?pageId=${pageId}&from=${from}&to=${to}`)
+        const data = await res.json()
+        if (!res.ok) throw new Error(data.error ?? 'failed')
+        setMonthAvail((prev) => ({
+          ...prev,
+          [key]: { dates: data.dates ?? [], slotsByDate: data.slotsByDate ?? {}, fetchedAt: Date.now() },
+        }))
+      } catch {
+        setMonthError(true)
+      } finally {
+        setMonthLoading(false)
+      }
+    },
+    [monthAvail]
+  )
+
+  useEffect(() => {
+    // 初回表示の今月分はマウント時に取得済み。月を移動したときだけここで取得する
+    if (page && !monthLoading) loadMonth(page.id, currentMonth)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page, currentMonth])
+
+  // ある日の枠一覧が確定したら、月キャッシュにも反映する（0 件ならその日を選択不可に）
+  function updateDaySlots(dateStr: string, daySlots: TimeSlot[]) {
+    const key = dateStr.slice(0, 7)
+    setMonthAvail((prev) => {
+      const m = prev[key]
+      if (!m) return prev
+      const dates = daySlots.length > 0 ? (m.dates.includes(dateStr) ? m.dates : [...m.dates, dateStr].sort()) : m.dates.filter((d) => d !== dateStr)
+      return { ...prev, [key]: { ...m, dates, slotsByDate: { ...m.slotsByDate, [dateStr]: daySlots } } }
+    })
+  }
+
+  // サーバーから最新の枠を取り直す（予約失敗時など、空き状況が変わった可能性があるとき用）
+  async function fetchDaySlots(dateStr: string): Promise<TimeSlot[]> {
+    const res = await fetch(`/api/availability?pageId=${page!.id}&date=${dateStr}`)
+    const data = await res.json()
+    const daySlots: TimeSlot[] = res.ok ? data.slots ?? [] : []
+    updateDaySlots(dateStr, daySlots)
+    return daySlots
+  }
+
   async function handleDayClick(day: Date) {
     setSelectedDate(day)
     setSelectedSlot(null)
     setSubmitError(null)
-    setSlotsLoading(true)
     setStep('slots')
     const dateStr = format(day, 'yyyy-MM-dd')
-    const res = await fetch(`/api/availability?pageId=${page!.id}&date=${dateStr}`)
-    const data = await res.json()
-    setSlots(data.slots ?? [])
+    // 月の空き状況を取得した時点の枠を持っているので、通常はサーバーに問い合わせずに即表示する
+    const cached = monthAvail[dateStr.slice(0, 7)]?.slotsByDate[dateStr]
+    if (cached) {
+      setSlots(cached)
+      return
+    }
+    setSlotsLoading(true)
+    setSlots(await fetchDaySlots(dateStr))
     setSlotsLoading(false)
   }
 
@@ -90,10 +180,7 @@ export default function BookPage({ params }: { params: { slug: string } }) {
         setSubmitError(data.error ?? '予約できませんでした。時間を選び直してください。')
         // 空き状況が変わっている可能性があるため、選択中の日付を再取得
         if (selectedDate) {
-          const dateStr = format(selectedDate, 'yyyy-MM-dd')
-          const refresh = await fetch(`/api/availability?pageId=${page!.id}&date=${dateStr}`)
-          const refreshData = await refresh.json()
-          setSlots(refreshData.slots ?? [])
+          setSlots(await fetchDaySlots(format(selectedDate, 'yyyy-MM-dd')))
         }
         setSelectedSlot(null)
         setStep('slots')
@@ -129,8 +216,9 @@ export default function BookPage({ params }: { params: { slug: string } }) {
   const days = eachDayOfInterval({ start: startOfMonth(currentMonth), end: endOfMonth(currentMonth) })
   const startDow = startOfMonth(currentMonth).getDay()
 
-  const amSlots = slots.filter((s) => new Date(s.time).getHours() < 12)
-  const pmSlots = slots.filter((s) => new Date(s.time).getHours() >= 12)
+  const amSlots = slots.filter((s) => Number(fmtJst(s.time, 'H')) < 12)
+  const pmSlots = slots.filter((s) => Number(fmtJst(s.time, 'H')) >= 12)
+  const availableDates = monthAvail[monthKey]?.dates
 
   return (
     <div className="min-h-screen bg-gray-50 py-8 px-4">
@@ -139,6 +227,9 @@ export default function BookPage({ params }: { params: { slug: string } }) {
           <h1 className="text-2xl font-bold text-gray-900">{page.title}</h1>
           {page.description && <p className="text-gray-500 mt-2">{page.description}</p>}
           <p className="text-sm text-indigo-600 mt-2">{page.duration_minutes}分の面接</p>
+          <p className="text-xs text-gray-400 mt-1">
+            受付時間: {page.available_start_hour ?? 9}:00〜{page.available_end_hour ?? 18}:00（日本時間）
+          </p>
         </div>
 
         {/* Calendar */}
@@ -171,24 +262,44 @@ export default function BookPage({ params }: { params: { slug: string } }) {
               // その日の終わり(翌0時)が earliestBookable より前なら、その日は予約不可
               const endOfDay = addDays(startOfDay(day), 1)
               const tooSoon = isBefore(endOfDay, earliestBookable)
-              const isDisabled = isBefore(day, today) || tooSoon || isBefore(maxDate, day) || !page.available_days.includes(day.getDay())
+              const dateStr = format(day, 'yyyy-MM-dd')
+              const outOfRange = isBefore(day, today) || tooSoon || isBefore(maxDate, day) || !page.available_days.includes(day.getDay())
+              // 空き状況の取得が終わるまでは選択不可。取得後は空き枠のある日だけ選択可
+              const hasAvailability = availableDates ? availableDates.includes(dateStr) : false
+              const isDisabled = outOfRange || !hasAvailability
               const isSelected = selectedDate ? isSameDay(day, selectedDate) : false
               return (
                 <button
-                  key={day.toISOString()}
+                  key={dateStr}
                   onClick={() => !isDisabled && handleDayClick(day)}
                   disabled={isDisabled}
+                  aria-label={`${format(day, 'M月d日')}${isDisabled ? '（予約不可）' : '（予約可）'}`}
                   className={`
                     aspect-square flex items-center justify-center rounded-lg text-sm font-medium transition-colors
-                    ${isDisabled ? 'text-gray-300 cursor-not-allowed' : 'hover:bg-indigo-50 cursor-pointer'}
+                    ${isDisabled ? 'text-gray-300 cursor-not-allowed' : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100 cursor-pointer'}
                     ${isSelected ? 'bg-indigo-600 text-white hover:bg-indigo-600' : ''}
-                    ${!isSelected && !isDisabled ? 'text-gray-700' : ''}
                   `}
                 >
                   {day.getDate()}
                 </button>
               )
             })}
+          </div>
+          <div className="mt-3 text-xs text-gray-400 min-h-[1rem]">
+            {monthLoading ? (
+              <span>空き状況を確認中...</span>
+            ) : monthError ? (
+              <span className="text-red-600">
+                空き状況を取得できませんでした。{' '}
+                <button type="button" onClick={() => page && loadMonth(page.id, currentMonth, true)} className="underline">
+                  再読み込み
+                </button>
+              </span>
+            ) : availableDates && availableDates.length === 0 ? (
+              <span>この月に予約可能な日はありません。別の月をご確認ください。</span>
+            ) : (
+              <span>色付きの日付が予約可能です（日本時間）。</span>
+            )}
           </div>
         </div>
 
@@ -197,6 +308,7 @@ export default function BookPage({ params }: { params: { slug: string } }) {
           <div className="bg-white rounded-2xl shadow-sm border p-6 mb-6">
             <h2 className="text-lg font-semibold text-gray-900 mb-4">
               {format(selectedDate, 'M月d日(E)', { locale: ja })}の空き時間
+              <span className="text-xs font-normal text-gray-400 ml-2">日本時間</span>
             </h2>
             {submitError && (
               <p className="text-sm text-red-600 bg-red-50 border border-red-200 rounded-lg px-3 py-2 mb-4">
@@ -223,7 +335,7 @@ export default function BookPage({ params }: { params: { slug: string } }) {
                               : 'border-gray-200 hover:border-indigo-400 hover:text-indigo-600'
                           }`}
                         >
-                          {format(new Date(slot.time), 'HH:mm')}
+                          {fmtJst(slot.time, 'HH:mm')}
                         </button>
                       ))}
                     </div>
@@ -243,7 +355,7 @@ export default function BookPage({ params }: { params: { slug: string } }) {
                               : 'border-gray-200 hover:border-indigo-400 hover:text-indigo-600'
                           }`}
                         >
-                          {format(new Date(slot.time), 'HH:mm')}
+                          {fmtJst(slot.time, 'HH:mm')}
                         </button>
                       ))}
                     </div>
@@ -259,7 +371,7 @@ export default function BookPage({ params }: { params: { slug: string } }) {
           <div className="bg-white rounded-2xl shadow-sm border p-6">
             <h2 className="text-lg font-semibold text-gray-900 mb-1">予約情報を入力</h2>
             <p className="text-sm text-indigo-600 mb-4">
-              {selectedDate && format(selectedDate, 'M月d日(E)', { locale: ja })} {format(new Date(selectedSlot.time), 'HH:mm')} 〜 (担当: {selectedSlot.staffName})
+              {fmtJst(selectedSlot.time, 'M月d日(E) HH:mm')} 〜 (担当: {selectedSlot.staffName})
             </p>
             <form onSubmit={handleSubmit} className="space-y-4">
               <div>

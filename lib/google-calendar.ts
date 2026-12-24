@@ -1,6 +1,7 @@
-import { google } from 'googleapis'
+import { google, type calendar_v3 } from 'googleapis'
 import { createServiceClient } from './supabase/server'
 import type { BookingData } from './types'
+import { HOUR_MS, getDayWindow, toJstDateStr, dayOfWeek } from './jst'
 
 const SCOPES = ['https://www.googleapis.com/auth/calendar']
 const JST = 'Asia/Tokyo'
@@ -81,17 +82,25 @@ async function getBusyIntervals(
   timeMin: Date,
   timeMax: Date
 ): Promise<Array<{ start: Date; end: Date }>> {
-  const resp = await calendar.events.list({
-    calendarId,
-    timeMin: timeMin.toISOString(),
-    timeMax: timeMax.toISOString(),
-    singleEvents: true,
-    orderBy: 'startTime',
-    maxResults: 2500,
-  })
+  // 月単位でまとめて取得することがあるため、ページングして全件取得する
+  const items: calendar_v3.Schema$Event[] = []
+  let pageToken: string | undefined
+  do {
+    const resp = await calendar.events.list({
+      calendarId,
+      timeMin: timeMin.toISOString(),
+      timeMax: timeMax.toISOString(),
+      singleEvents: true,
+      orderBy: 'startTime',
+      maxResults: 2500,
+      pageToken,
+    })
+    items.push(...(resp.data.items ?? []))
+    pageToken = resp.data.nextPageToken ?? undefined
+  } while (pageToken)
 
   const intervals: Array<{ start: Date; end: Date }> = []
-  for (const ev of resp.data.items ?? []) {
+  for (const ev of items) {
     if (ev.status === 'cancelled') continue
     // 「予定なし(Free)」表示の予定はブロックしない（Google標準のスケジューリングと同じ挙動）。
     // 終日予定はデフォルトが Free のため、週末の情報系終日予定などで丸ごとブロックされるのを防ぐ。
@@ -152,73 +161,114 @@ export async function getStaffBusyIntervals(
   const calendar = google.calendar({ version: 'v3', auth: oauth2Client })
   const calendarIds = await getCalendarIdsToCheck(calendar, calendarId)
 
-  const busy: Array<{ start: Date; end: Date }> = []
-  for (const id of calendarIds) {
-    try {
-      busy.push(...(await getBusyIntervals(calendar, id, timeMin, timeMax)))
-    } catch (e) {
-      console.error(`getStaffBusyIntervals: getBusyIntervals failed for calendar ${id}:`, e)
-    }
-  }
-  return { calendarIds, busy }
+  // カレンダーごとに直列で取得すると件数分だけ待ち時間が積み上がるため、並列で取得する
+  const perCalendar = await Promise.all(
+    calendarIds.map(async (id) => {
+      try {
+        return await getBusyIntervals(calendar, id, timeMin, timeMax)
+      } catch (e) {
+        console.error(`getStaffBusyIntervals: getBusyIntervals failed for calendar ${id}:`, e)
+        return []
+      }
+    })
+  )
+  return { calendarIds, busy: perCalendar.flat() }
 }
 
-export async function getAvailableSlots(
-  staffList: Array<{ id: string; name: string; google_refresh_token: string | null; google_calendar_id: string }>,
-  date: Date,
-  durationMinutes: number,
-  bufferMinutes: number,
-  startHour: number,
-  endHour: number,
-  minNoticeHours: number = 24,
+export interface AvailabilityOptions {
+  durationMinutes: number
+  bufferMinutes: number
+  /** 受付開始時刻（JST, 0〜24） */
+  startHour: number
+  /** 受付終了時刻（JST, 0〜24）。この時刻までに終わる枠のみ表示する */
+  endHour: number
+  minNoticeHours?: number
   adminStaffId?: string
-): Promise<AvailableSlot[]> {
-  const dateStr = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
-  const dayStart = new Date(`${dateStr}T${String(startHour).padStart(2, '0')}:00:00+09:00`)
-  const dayEnd = new Date(`${dateStr}T${String(endHour).padStart(2, '0')}:00:00+09:00`)
+}
+
+/**
+ * 複数日分の空き枠をまとめて計算する。
+ *
+ * 日ごとに Google Calendar を叩くとカレンダー数×日数のリクエストになるため、
+ * 対象期間全体の busy 区間と確定予約を 1 回で取得し、日ごとにスロットを切り出す。
+ * 月表示で「空きのある日」を出すために使う。
+ *
+ * 戻り値は dateStr('YYYY-MM-DD') → その日の空き枠。空きのない日は空配列。
+ */
+export async function getAvailableSlotsForDates(
+  staffList: Array<{ id: string; name: string; google_refresh_token: string | null; google_calendar_id: string }>,
+  dateStrs: string[],
+  options: AvailabilityOptions
+): Promise<Record<string, AvailableSlot[]>> {
+  const { durationMinutes, bufferMinutes, startHour, endHour, minNoticeHours = 24, adminStaffId } = options
+
+  const result: Record<string, AvailableSlot[]> = {}
+  for (const d of dateStrs) result[d] = []
+  if (dateStrs.length === 0) return result
+  // 受付時間が逆転・同一なら枠は存在しない
+  if (!(endHour > startHour)) return result
+
+  const sorted = [...dateStrs].sort()
+  const rangeStart = getDayWindow(sorted[0], startHour, endHour).dayStart
+  const rangeEnd = getDayWindow(sorted[sorted.length - 1], startHour, endHour).dayEnd
 
   // 「今から minNoticeHours 時間後」以降のスロットのみ予約可能にする。
-  const earliestBookable = new Date(Date.now() + minNoticeHours * 60 * 60 * 1000)
+  const earliestBookable = new Date(Date.now() + minNoticeHours * HOUR_MS)
 
+  const connectedStaff = staffList.filter((s) => s.google_refresh_token)
   const staffBusyMap: Record<string, Array<{ start: Date; end: Date }>> = {}
+  for (const staff of staffList) staffBusyMap[staff.id] = []
 
-  await Promise.all(
-    staffList
-      .filter((s) => s.google_refresh_token)
-      .map(async (staff) => {
-        try {
-          const { busy } = await getStaffBusyIntervals(staff.id, dayStart, dayEnd)
-          staffBusyMap[staff.id] = busy
-        } catch (e) {
-          // 取得失敗時に空き扱いするとブロックがすり抜けるため、ログを必ず残す
-          console.error(`getAvailableSlots: failed to load calendar for staff ${staff.id}:`, e)
-          staffBusyMap[staff.id] = []
-        }
-      })
-  )
+  const startedAt = Date.now()
+  const supabase = createServiceClient()
+
+  // Google Calendar（スタッフ全員 + 管理者）と DB の問い合わせは互いに依存しないので、
+  // すべて同時に投げて最も遅いもの 1 つ分の待ち時間に抑える。
+  const fetchBusy = async (staffId: string, label: string) => {
+    try {
+      const { busy } = await getStaffBusyIntervals(staffId, rangeStart, rangeEnd)
+      return busy
+    } catch (e) {
+      // 取得失敗時に空き扱いするとブロックがすり抜けるため、ログを必ず残す
+      console.error(`getAvailableSlotsForDates: failed to load ${label} calendar ${staffId}:`, e)
+      return [] as Array<{ start: Date; end: Date }>
+    }
+  }
 
   // 予約イベントは ADMIN_STAFF_ID が設定されていると全て管理者カレンダーに作成される。
   // そのため、管理者カレンダーが埋まっている時間はどのスタッフでも予約不可。
   // 管理者カレンダーの busy を全スタッフの busy に合算する。
-  if (adminStaffId) {
-    try {
-      const { busy: adminBusy } = await getStaffBusyIntervals(adminStaffId, dayStart, dayEnd)
-      for (const staff of staffList) {
-        if (!staffBusyMap[staff.id]) staffBusyMap[staff.id] = []
-        staffBusyMap[staff.id].push(...adminBusy)
-      }
-    } catch (e) {
-      console.error(`getAvailableSlots: failed to load admin calendar ${adminStaffId}:`, e)
+  // 管理者自身が担当スタッフでもある場合は二重に取得しない。
+  const adminIsStaff = !!adminStaffId && connectedStaff.some((s) => s.id === adminStaffId)
+
+  const [staffBusyList, adminBusy, existingBookingsRes, allBookingsRes] = await Promise.all([
+    Promise.all(connectedStaff.map((staff) => fetchBusy(staff.id, 'staff'))),
+    adminStaffId && !adminIsStaff ? fetchBusy(adminStaffId, 'admin') : Promise.resolve(null),
+    supabase
+      .from('bookings')
+      .select('staff_id, start_time, end_time')
+      .gte('start_time', rangeStart.toISOString())
+      .lt('start_time', rangeEnd.toISOString())
+      .eq('status', 'confirmed'),
+    // Load total confirmed booking counts per staff for even distribution
+    supabase.from('bookings').select('staff_id').eq('status', 'confirmed'),
+  ])
+
+  connectedStaff.forEach((staff, i) => {
+    staffBusyMap[staff.id] = [...staffBusyList[i]]
+  })
+  const sharedBusy = adminIsStaff ? staffBusyMap[adminStaffId!] : adminBusy
+  if (sharedBusy) {
+    for (const staff of staffList) {
+      if (staff.id !== adminStaffId) staffBusyMap[staff.id].push(...sharedBusy)
     }
   }
 
-  const supabase = createServiceClient()
-  const { data: existingBookings } = await supabase
-    .from('bookings')
-    .select('staff_id, start_time, end_time')
-    .gte('start_time', dayStart.toISOString())
-    .lt('start_time', dayEnd.toISOString())
-    .eq('status', 'confirmed')
+  const existingBookings = existingBookingsRes.data
+  const allBookings = allBookingsRes.data
+  console.log(
+    `getAvailableSlotsForDates: loaded ${connectedStaff.length} staff calendars for ${dateStrs.length} days in ${Date.now() - startedAt}ms`
+  )
 
   for (const booking of existingBookings ?? []) {
     const staffId = booking.staff_id
@@ -229,58 +279,82 @@ export async function getAvailableSlots(
     })
   }
 
-  // Load total confirmed booking counts per staff for even distribution
-  const { data: allBookings } = await supabase
-    .from('bookings')
-    .select('staff_id')
-    .eq('status', 'confirmed')
-
   const bookingCounts: Record<string, number> = {}
   for (const staff of staffList) bookingCounts[staff.id] = 0
   for (const b of allBookings ?? []) {
     if (bookingCounts[b.staff_id] !== undefined) bookingCounts[b.staff_id]++
   }
 
-  // Track assignments made within this slot generation to keep balance
+  // Track assignments made within this run to keep balance
   const assignedThisRun: Record<string, number> = {}
   for (const staff of staffList) assignedThisRun[staff.id] = 0
 
-  const slots: AvailableSlot[] = []
-  const slotTime = new Date(dayStart)
+  const stepMs = (durationMinutes + bufferMinutes) * 60 * 1000
+  const durationMs = durationMinutes * 60 * 1000
 
-  while (slotTime < dayEnd) {
-    const slotEnd = new Date(slotTime.getTime() + durationMinutes * 60 * 1000)
-    if (slotEnd > dayEnd) break
+  for (const dateStr of sorted) {
+    const { dayStart, dayEnd } = getDayWindow(dateStr, startHour, endHour)
+    const slots: AvailableSlot[] = []
 
-    // 最小リードタイムより前のスロットはスキップ（例: 24時間以内の予約は不可）
-    if (slotTime < earliestBookable) {
-      slotTime.setMinutes(slotTime.getMinutes() + durationMinutes + bufferMinutes)
-      continue
-    }
+    // 受付開始時刻から duration+buffer 刻みで、受付終了時刻までに終わる枠のみ生成する。
+    // これにより受付時間外の枠は絶対に出ない。
+    for (let t = dayStart.getTime(); t + durationMs <= dayEnd.getTime(); t += stepMs) {
+      const slotTime = new Date(t)
+      const slotEnd = new Date(t + durationMs)
 
-    // Find available staff, then pick the one with fewest total bookings (even distribution)
-    const availableStaff = staffList
-      .filter((s) => s.google_refresh_token)
-      .filter((staff) => {
+      // 最小リードタイムより前のスロットはスキップ（例: 24時間以内の予約は不可）
+      if (slotTime < earliestBookable) continue
+
+      // Find available staff, then pick the one with fewest total bookings (even distribution)
+      const availableStaff = connectedStaff.filter((staff) => {
         const busy = staffBusyMap[staff.id] ?? []
         return !busy.some((b) => slotTime < b.end && slotEnd > b.start)
       })
 
-    if (availableStaff.length > 0) {
-      availableStaff.sort((a, b) => {
-        const loadA = (bookingCounts[a.id] ?? 0) + (assignedThisRun[a.id] ?? 0)
-        const loadB = (bookingCounts[b.id] ?? 0) + (assignedThisRun[b.id] ?? 0)
-        return loadA - loadB
-      })
-      const chosen = availableStaff[0]
-      slots.push({ time: new Date(slotTime), staffId: chosen.id, staffName: chosen.name })
-      assignedThisRun[chosen.id] = (assignedThisRun[chosen.id] ?? 0) + 1
+      if (availableStaff.length > 0) {
+        availableStaff.sort((a, b) => {
+          const loadA = (bookingCounts[a.id] ?? 0) + (assignedThisRun[a.id] ?? 0)
+          const loadB = (bookingCounts[b.id] ?? 0) + (assignedThisRun[b.id] ?? 0)
+          return loadA - loadB
+        })
+        const chosen = availableStaff[0]
+        slots.push({ time: slotTime, staffId: chosen.id, staffName: chosen.name })
+        assignedThisRun[chosen.id] = (assignedThisRun[chosen.id] ?? 0) + 1
+      }
     }
 
-    slotTime.setMinutes(slotTime.getMinutes() + durationMinutes + bufferMinutes)
+    result[dateStr] = slots
   }
 
-  return slots
+  return result
+}
+
+/** 1 日分の空き枠を返す（getAvailableSlotsForDates の単日ラッパー） */
+export async function getAvailableSlots(
+  staffList: Array<{ id: string; name: string; google_refresh_token: string | null; google_calendar_id: string }>,
+  dateStr: string,
+  options: AvailabilityOptions
+): Promise<AvailableSlot[]> {
+  const byDate = await getAvailableSlotsForDates(staffList, [dateStr], options)
+  return byDate[dateStr] ?? []
+}
+
+/**
+ * 指定の開始/終了時刻が、予約ページの受付時間（JST）内に収まっているか。
+ * 画面表示後に設定が変わった場合や、古い画面・不正なリクエストからの送信で
+ * 受付時間外に予約が入るのを防ぐために、確定時にも検証する。
+ */
+export function isWithinBusinessHours(
+  start: Date,
+  end: Date,
+  startHour: number,
+  endHour: number,
+  availableDays?: number[] | null
+): boolean {
+  const dateStr = toJstDateStr(start)
+  if (Array.isArray(availableDays) && !availableDays.includes(dayOfWeek(dateStr))) return false
+  const { dayStart, dayEnd } = getDayWindow(dateStr, startHour, endHour)
+  return start >= dayStart && end <= dayEnd
 }
 
 /**
