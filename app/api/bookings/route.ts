@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
+
+export const dynamic = 'force-dynamic'
 import { createServiceClient } from '@/lib/supabase/server'
 import { createCalendarEvent, isStaffSlotFree, isWithinBusinessHours } from '@/lib/google-calendar'
 import { notifySlackNewBooking } from '@/lib/slack'
