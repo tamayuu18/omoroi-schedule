@@ -16,6 +16,8 @@ interface BookingPage {
   buffer_minutes: number
   available_start_hour: number
   available_end_hour: number
+  weekend_start_hour?: number | null
+  weekend_end_hour?: number | null
   min_notice_hours: number
   available_days: number[]
   is_active: boolean
@@ -31,6 +33,14 @@ function formatDays(days: number[] | null | undefined): string {
   return days.map((d) => WEEKDAY_LABELS[d]).join('・')
 }
 
+function formatHours(page: BookingPage): string {
+  const weekday = `${page.available_start_hour ?? 9}:00〜${page.available_end_hour ?? 18}:00`
+  if (page.weekend_start_hour != null && page.weekend_end_hour != null) {
+    return `平日 ${weekday} / 土日 ${page.weekend_start_hour}:00〜${page.weekend_end_hour}:00`
+  }
+  return weekday
+}
+
 const EMPTY_FORM = {
   title: '',
   slug: '',
@@ -39,6 +49,10 @@ const EMPTY_FORM = {
   buffer_minutes: 15,
   available_start_hour: 9,
   available_end_hour: 18,
+  // 土日を平日と別の受付時間にするか。false なら土日も平日と同じ時間
+  weekend_enabled: false,
+  weekend_start_hour: 10,
+  weekend_end_hour: 15,
   min_notice_hours: 24,
   available_days: [1, 2, 3, 4, 5],
   staffIds: [] as string[],
@@ -69,18 +83,25 @@ export default function PagesPage() {
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
-    if (editingId) {
-      await fetch(`/api/booking-pages/${editingId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(form),
-      })
-    } else {
-      await fetch('/api/booking-pages', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(form),
-      })
+    const { weekend_enabled, ...rest } = form
+    const payload = {
+      ...rest,
+      // 土日を別時間にしない場合は null を送って「平日と同じ」に戻す
+      weekend_start_hour: weekend_enabled ? form.weekend_start_hour : null,
+      weekend_end_hour: weekend_enabled ? form.weekend_end_hour : null,
+    }
+    const res = await fetch(editingId ? `/api/booking-pages/${editingId}` : '/api/booking-pages', {
+      method: editingId ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) {
+      alert(`保存に失敗しました: ${data.error ?? res.status}`)
+      return
+    }
+    if (data.warning === 'weekend_hours_not_saved') {
+      alert('土日の受付時間は保存されませんでした。データベースにマイグレーション 005_weekend_hours.sql を適用してください。')
     }
     setShowForm(false)
     setEditingId(null)
@@ -97,6 +118,9 @@ export default function PagesPage() {
       buffer_minutes: page.buffer_minutes ?? 15,
       available_start_hour: page.available_start_hour ?? 9,
       available_end_hour: page.available_end_hour ?? 18,
+      weekend_enabled: page.weekend_start_hour != null && page.weekend_end_hour != null,
+      weekend_start_hour: page.weekend_start_hour ?? 10,
+      weekend_end_hour: page.weekend_end_hour ?? 15,
       min_notice_hours: page.min_notice_hours ?? 24,
       available_days: page.available_days ?? [1, 2, 3, 4, 5],
       staffIds: page.staff?.map((s) => s.id) ?? [],
@@ -205,7 +229,7 @@ export default function PagesPage() {
             </div>
             <div className="grid grid-cols-2 gap-4">
               <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">受付開始時間</label>
+                <label className="block text-sm font-medium text-gray-700 mb-1">受付開始時間（平日）</label>
                 <select
                   value={form.available_start_hour}
                   onChange={(e) => setForm({ ...form, available_start_hour: Number(e.target.value) })}
@@ -217,7 +241,7 @@ export default function PagesPage() {
                 </select>
               </div>
               <div>
-                <label className="block text-sm font-medium text-gray-700 mb-1">受付終了時間</label>
+                <label className="block text-sm font-medium text-gray-700 mb-1">受付終了時間（平日）</label>
                 <select
                   value={form.available_end_hour}
                   onChange={(e) => setForm({ ...form, available_end_hour: Number(e.target.value) })}
@@ -236,6 +260,56 @@ export default function PagesPage() {
                 日本時間 {form.available_start_hour}:00〜{form.available_end_hour}:00 の間で、{form.available_end_hour}:00 までに終わる枠のみ表示されます。
               </p>
             )}
+            <div>
+              <label className="flex items-center gap-2 text-sm font-medium text-gray-700">
+                <input
+                  type="checkbox"
+                  checked={form.weekend_enabled}
+                  onChange={(e) => setForm({ ...form, weekend_enabled: e.target.checked })}
+                  className="rounded"
+                />
+                土日は平日と別の受付時間にする
+              </label>
+              {form.weekend_enabled ? (
+                <>
+                  <div className="grid grid-cols-2 gap-4 mt-2">
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-1">受付開始時間（土日）</label>
+                      <select
+                        value={form.weekend_start_hour}
+                        onChange={(e) => setForm({ ...form, weekend_start_hour: Number(e.target.value) })}
+                        className="w-full border rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      >
+                        {HOUR_OPTIONS.filter((h) => h < 24).map((h) => (
+                          <option key={h} value={h}>{h}:00</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-1">受付終了時間（土日）</label>
+                      <select
+                        value={form.weekend_end_hour}
+                        onChange={(e) => setForm({ ...form, weekend_end_hour: Number(e.target.value) })}
+                        className="w-full border rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      >
+                        {HOUR_OPTIONS.filter((h) => h > 0).map((h) => (
+                          <option key={h} value={h}>{h}:00</option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                  {form.weekend_end_hour <= form.weekend_start_hour ? (
+                    <p className="text-xs text-red-600 mt-1">土日の受付終了時間は受付開始時間より後にしてください。</p>
+                  ) : (
+                    <p className="text-xs text-gray-400 mt-1">
+                      土曜・日曜は {form.weekend_start_hour}:00〜{form.weekend_end_hour}:00 で受け付けます（受付曜日で土・日を選んでいる場合のみ有効）。
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p className="text-xs text-gray-400 mt-1">チェックを外すと土日も平日と同じ受付時間になります。</p>
+              )}
+            </div>
             <div>
               <label className="block text-sm font-medium text-gray-700 mb-1">予約受付の最小リードタイム（時間）</label>
               <input
@@ -303,7 +377,10 @@ export default function PagesPage() {
             <div className="flex gap-3">
               <button
                 type="submit"
-                disabled={form.available_end_hour <= form.available_start_hour}
+                disabled={
+                  form.available_end_hour <= form.available_start_hour ||
+                  (form.weekend_enabled && form.weekend_end_hour <= form.weekend_start_hour)
+                }
                 className="bg-indigo-600 text-white px-6 py-2 rounded-lg text-sm hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 {editingId ? '保存する' : '作成する'}
@@ -329,7 +406,7 @@ export default function PagesPage() {
                   <p className="font-medium text-gray-900">{page.title}</p>
                   <p className="text-sm text-gray-500">/book/{page.slug} · {page.duration_minutes}分</p>
                   <p className="text-xs text-gray-500 mt-1">
-                    受付: {formatDays(page.available_days)} {page.available_start_hour ?? 9}:00〜{page.available_end_hour ?? 18}:00（日本時間）
+                    受付: {formatDays(page.available_days)} {formatHours(page)}（日本時間）
                   </p>
                   {page.staff && page.staff.length > 0 && (
                     <p className="text-xs text-gray-400 mt-1">

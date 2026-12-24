@@ -6,6 +6,8 @@ import { createCalendarEvent, isStaffSlotFree, isWithinBusinessHours } from '@/l
 import { notifySlackNewBooking } from '@/lib/slack'
 import { format } from 'date-fns'
 import { toZonedTime } from 'date-fns-tz'
+import { getHoursForDate } from '@/lib/booking-hours'
+import { toJstDateStr } from '@/lib/jst'
 import { createClient } from '@supabase/supabase-js'
 
 function createCrmClient() {
@@ -77,15 +79,9 @@ export async function POST(req: NextRequest) {
     }
 
     // 1.5) 受付時間・受付曜日の範囲内か（画面表示後に設定が変わった場合や不正な送信を弾く）
-    if (
-      !isWithinBusinessHours(
-        startTime,
-        endTime,
-        page.available_start_hour ?? 9,
-        page.available_end_hour ?? 18,
-        page.available_days
-      )
-    ) {
+    //      土日は平日と別の受付時間になっている場合がある
+    const hoursForSlot = getHoursForDate(page, toJstDateStr(startTime))
+    if (!isWithinBusinessHours(startTime, endTime, hoursForSlot.startHour, hoursForSlot.endHour, page.available_days)) {
       return NextResponse.json(
         { error: 'この時間帯は受付時間外です。別の時間をお選びください。' },
         { status: 409 }

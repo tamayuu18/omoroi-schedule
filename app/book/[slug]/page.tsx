@@ -21,6 +21,8 @@ interface BookingPage {
   available_days: number[]
   available_start_hour: number
   available_end_hour: number
+  weekend_start_hour?: number | null
+  weekend_end_hour?: number | null
   min_notice_hours: number
 }
 
@@ -228,7 +230,11 @@ export default function BookPage({ params }: { params: { slug: string } }) {
           {page.description && <p className="text-gray-500 mt-2">{page.description}</p>}
           <p className="text-sm text-indigo-600 mt-2">{page.duration_minutes}分の面接</p>
           <p className="text-xs text-gray-400 mt-1">
-            受付時間: {page.available_start_hour ?? 9}:00〜{page.available_end_hour ?? 18}:00（日本時間）
+            受付時間:{' '}
+            {page.weekend_start_hour != null && page.weekend_end_hour != null
+              ? `平日 ${page.available_start_hour ?? 9}:00〜${page.available_end_hour ?? 18}:00 / 土日 ${page.weekend_start_hour}:00〜${page.weekend_end_hour}:00`
+              : `${page.available_start_hour ?? 9}:00〜${page.available_end_hour ?? 18}:00`}
+            （日本時間）
           </p>
         </div>
 

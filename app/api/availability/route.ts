@@ -4,6 +4,7 @@ export const dynamic = 'force-dynamic'
 import { createServiceClient } from '@/lib/supabase/server'
 import { getAvailableSlots, getAvailableSlotsForDates } from '@/lib/google-calendar'
 import { addDaysStr, dayOfWeek, isDateStr, todayJst } from '@/lib/jst'
+import { getHoursForDate, getWeekdayHours } from '@/lib/booking-hours'
 
 // from〜to でまとめて取得できる最大日数（1カ月表示 + 前後余白）
 const MAX_RANGE_DAYS = 62
@@ -57,8 +58,9 @@ export async function GET(req: NextRequest) {
     const options = {
       durationMinutes: page.duration_minutes,
       bufferMinutes: page.buffer_minutes ?? 15,
-      startHour: page.available_start_hour ?? 9,
-      endHour: page.available_end_hour ?? 18,
+      ...getWeekdayHours(page),
+      // 土日は別の受付時間（未設定なら平日と同じ）
+      hoursForDate: (d: string) => getHoursForDate(page, d),
       minNoticeHours: page.min_notice_hours ?? 24,
       adminStaffId: process.env.ADMIN_STAFF_ID,
     }
