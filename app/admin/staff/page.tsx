@@ -6,7 +6,7 @@ interface Staff {
   id: string
   name: string
   email: string
-  google_refresh_token: string | null
+  has_google_token: boolean
   google_channel_id: string | null
   google_channel_expiry: string | null
   is_active: boolean
@@ -134,7 +134,7 @@ export default function StaffPage() {
                   </button>
                 </div>
                 <div className="flex items-center gap-3">
-                  {s.google_refresh_token ? (
+                  {s.has_google_token ? (
                     <span className="inline-flex items-center px-2 py-1 rounded-full text-xs font-medium bg-green-100 text-green-800">
                       Google Calendar 連携済み
                     </span>
@@ -143,7 +143,7 @@ export default function StaffPage() {
                       未連携
                     </span>
                   )}
-                  {s.google_refresh_token && (
+                  {s.has_google_token && (
                     <button
                       onClick={() => handleWatch(s.id)}
                       disabled={watchingId === s.id}
