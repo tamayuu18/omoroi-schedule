@@ -57,7 +57,7 @@ async function getAuthClientForStaff(staffId: string) {
     }
   })
 
-  return { oauth2Client, calendarId: staff.google_calendar_id || 'primary' }
+  return { oauth2Client, calendarId: staff.google_calendar_id || 'primary', staffEmail: staff.email as string }
 }
 
 export interface AvailableSlot {
@@ -123,29 +123,59 @@ async function getBusyIntervals(
 }
 
 /**
- * スタッフが「編集権限を持つ」全カレンダーの ID を返す。
- *
- * primary だけを見ていると、別カレンダー（共有/チームカレンダー等）に入れた
- * ブロックがすり抜ける。owner/writer のカレンダーを全て対象にすることで、
- * 本人が管理しているカレンダー上のブロックを確実に拾う。
- * 祝日・誕生日などの購読系(accessRole=reader)はノイズになるため除外する。
+ * カレンダー ID が「誰かのアカウントのメインカレンダー」(= メールアドレス形式) か。
+ * チームカレンダー等は xxx@group.calendar.google.com、祝日などは xxx@import.calendar.google.com。
  */
-async function getCalendarIdsToCheck(
-  calendar: ReturnType<typeof google.calendar>,
-  configuredCalendarId: string
+export function isPersonalCalendarId(id: string): boolean {
+  return id.includes('@') && !/@(group|import)\.(v\.)?calendar\.google\.com$/i.test(id)
+}
+
+/**
+ * スタッフ本人の空き判定に使うカレンダー ID 一覧を返す。
+ *
+ * 対象:
+ *   - 本人のメインカレンダー（primary）
+ *   - 本人が owner/writer の共有/チームカレンダー（xxx@group.calendar.google.com）
+ *     … 別カレンダーに入れたブロックがすり抜けないようにするため
+ * 対象外:
+ *   - 「他のスタッフのメインカレンダー」。書き込み権限をもらっていても、それは他人の予定。
+ *     ここを含めると、他人の「対応不可」ブロックが本人の空きを潰してしまう
+ *     （例: 同僚の毎日 20〜23 時のブロックで、本人の 20 時以降の枠が全部消える）。
+ *   - 祝日・誕生日などの購読系(accessRole=reader)。
+ */
+export async function selectCalendarIdsToCheck(
+  items: Array<{ id?: string | null; accessRole?: string | null; primary?: boolean | null }>,
+  configuredCalendarId: string,
+  ownEmail: string
 ): Promise<string[]> {
   const ids = new Set<string>()
-  if (configuredCalendarId) ids.add(configuredCalendarId)
-  try {
-    const list = await calendar.calendarList.list({ maxResults: 250, showHidden: true })
-    for (const cal of list.data.items ?? []) {
-      if (!cal.id) continue
-      if (cal.accessRole === 'owner' || cal.accessRole === 'writer') ids.add(cal.id)
-    }
-  } catch (e) {
-    console.error('getCalendarIdsToCheck: calendarList.list failed:', e)
+  const primaryEntry = items.find((c) => c.primary && c.id)
+  // 'primary' と本人メールアドレスは同じカレンダーなので、実 ID に寄せて二重取得を避ける
+  const configured = configuredCalendarId === 'primary' && primaryEntry?.id ? primaryEntry.id : configuredCalendarId
+  if (configured) ids.add(configured)
+
+  for (const cal of items) {
+    if (!cal.id) continue
+    if (cal.accessRole !== 'owner' && cal.accessRole !== 'writer') continue
+    const isOwn = !!cal.primary || cal.id.toLowerCase() === ownEmail.toLowerCase() || cal.id === configured
+    if (!isOwn && isPersonalCalendarId(cal.id)) continue // 他人のメインカレンダー
+    ids.add(cal.id)
   }
   return Array.from(ids)
+}
+
+async function getCalendarIdsToCheck(
+  calendar: ReturnType<typeof google.calendar>,
+  configuredCalendarId: string,
+  ownEmail: string
+): Promise<string[]> {
+  try {
+    const list = await calendar.calendarList.list({ maxResults: 250, showHidden: true })
+    return selectCalendarIdsToCheck(list.data.items ?? [], configuredCalendarId, ownEmail)
+  } catch (e) {
+    console.error('getCalendarIdsToCheck: calendarList.list failed:', e)
+    return configuredCalendarId ? [configuredCalendarId] : []
+  }
 }
 
 /**
@@ -157,9 +187,9 @@ export async function getStaffBusyIntervals(
   timeMin: Date,
   timeMax: Date
 ): Promise<{ calendarIds: string[]; busy: Array<{ start: Date; end: Date }> }> {
-  const { oauth2Client, calendarId } = await getAuthClientForStaff(staffId)
+  const { oauth2Client, calendarId, staffEmail } = await getAuthClientForStaff(staffId)
   const calendar = google.calendar({ version: 'v3', auth: oauth2Client })
-  const calendarIds = await getCalendarIdsToCheck(calendar, calendarId)
+  const calendarIds = await getCalendarIdsToCheck(calendar, calendarId, staffEmail)
 
   // カレンダーごとに直列で取得すると件数分だけ待ち時間が積み上がるため、並列で取得する
   const perCalendar = await Promise.all(
