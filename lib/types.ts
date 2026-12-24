@@ -20,6 +20,9 @@ export interface BookingPage {
   max_days_ahead: number
   available_start_hour: number
   available_end_hour: number
+  /** 土日用の受付時間。null なら平日と同じ */
+  weekend_start_hour: number | null
+  weekend_end_hour: number | null
   available_days: number[]
   min_notice_hours: number
   is_active: boolean

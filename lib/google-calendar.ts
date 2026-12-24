@@ -212,6 +212,8 @@ export interface AvailabilityOptions {
   startHour: number
   /** 受付終了時刻（JST, 0〜24）。この時刻までに終わる枠のみ表示する */
   endHour: number
+  /** 日付ごとに受付時間を変えたい場合（例: 土日は別時間）。未指定なら startHour/endHour */
+  hoursForDate?: (dateStr: string) => { startHour: number; endHour: number }
   minNoticeHours?: number
   adminStaffId?: string
 }
@@ -231,16 +233,24 @@ export async function getAvailableSlotsForDates(
   options: AvailabilityOptions
 ): Promise<Record<string, AvailableSlot[]>> {
   const { durationMinutes, bufferMinutes, startHour, endHour, minNoticeHours = 24, adminStaffId } = options
+  const hoursFor = options.hoursForDate ?? (() => ({ startHour, endHour }))
 
   const result: Record<string, AvailableSlot[]> = {}
   for (const d of dateStrs) result[d] = []
   if (dateStrs.length === 0) return result
-  // 受付時間が逆転・同一なら枠は存在しない
-  if (!(endHour > startHour)) return result
 
+  // 日付ごとの受付時間（逆転・同一の日は枠なし）
   const sorted = [...dateStrs].sort()
-  const rangeStart = getDayWindow(sorted[0], startHour, endHour).dayStart
-  const rangeEnd = getDayWindow(sorted[sorted.length - 1], startHour, endHour).dayEnd
+  const windows = sorted
+    .map((d) => {
+      const h = hoursFor(d)
+      return h.endHour > h.startHour ? { dateStr: d, ...getDayWindow(d, h.startHour, h.endHour) } : null
+    })
+    .filter((w): w is { dateStr: string; dayStart: Date; dayEnd: Date } => w !== null)
+  if (windows.length === 0) return result
+
+  const rangeStart = new Date(Math.min(...windows.map((w) => w.dayStart.getTime())))
+  const rangeEnd = new Date(Math.max(...windows.map((w) => w.dayEnd.getTime())))
 
   // 「今から minNoticeHours 時間後」以降のスロットのみ予約可能にする。
   const earliestBookable = new Date(Date.now() + minNoticeHours * HOUR_MS)
@@ -322,8 +332,7 @@ export async function getAvailableSlotsForDates(
   const stepMs = (durationMinutes + bufferMinutes) * 60 * 1000
   const durationMs = durationMinutes * 60 * 1000
 
-  for (const dateStr of sorted) {
-    const { dayStart, dayEnd } = getDayWindow(dateStr, startHour, endHour)
+  for (const { dateStr, dayStart, dayEnd } of windows) {
     const slots: AvailableSlot[] = []
 
     // 受付開始時刻から duration+buffer 刻みで、受付終了時刻までに終わる枠のみ生成する。
