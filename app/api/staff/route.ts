@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
+
+export const dynamic = 'force-dynamic'
 import { createServiceClient } from '@/lib/supabase/server'
 
 /** トークン類を落とし、接続済みかどうかのフラグだけを付けて返す */
